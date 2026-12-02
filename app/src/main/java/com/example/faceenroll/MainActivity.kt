@@ -57,9 +57,31 @@ import java.util.UUID
 const val NOTICE_VERSION = "v1"
 const val MIN_SAMPLES = 5
 const val MAX_SAMPLES = 10
-const val TARGET = 6
-val PROMPTS = listOf("Look straight at the camera", "Turn your head slightly to one side", "Now turn slightly to the other side",
-    "Look straight; change lighting or position a little", "Look straight, with glasses/cap if you normally wear them", "Look straight, relaxed expression")
+
+/**
+ * One guided capture. Angles are in degrees (ML Kit): yaw = turn left/right (we use |yaw|),
+ * pitch = up/down (positive = looking up).
+ */
+data class Step(
+    val prompt: String,
+    val yaw: ClosedFloatingPointRange<Float>,
+    val pitch: ClosedFloatingPointRange<Float>,
+    val oppositeSide: Boolean = false,
+    val needsSmile: Boolean = false,
+)
+
+// 7 useful photos, not dozens of similar ones. No full profiles (max ~25°).
+val STEPS = listOf(
+    Step("Look straight at the camera, both eyes visible", 0f..10f, -10f..10f),
+    Step("Turn slightly to one side (about 15–20°), both eyes visible", 12f..25f, -10f..10f),
+    Step("Now turn slightly to the other side (about 15–20°)", 12f..25f, -10f..10f, oppositeSide = true),
+    Step("Look slightly up (about 10–15°)", 0f..10f, 8f..20f),
+    Step("Look slightly down (about 10–15°)", 0f..10f, -20f..-8f),
+    Step("Look straight with one gentle smile", 0f..10f, -10f..10f, needsSmile = true),
+    Step("Look straight in your normal room lighting (glasses/cap if you wear them, no glare, eyes uncovered)", 0f..10f, -10f..10f),
+)
+val TARGET = STEPS.size
+const val TIPS = "Tips: no filters, no strong shadows, no blur, eyes uncovered."
 
 enum class Screen { PAIR, HOME, CAPTURE, RESULT }
 data class Sample(val key: String, val file: File, val state: String, val note: String = "")
@@ -215,15 +237,13 @@ private fun check(faces: List<Face>, w: Float, h: Float, step: Int, g: Guide): S
     val ratio = b.height() / (2 * r)
     if (ratio < 0.62f) return "Move closer"
     if (ratio > 0.98f) return "Move back"
-    if (abs(f.headEulerAngleX) > 15f) return "Keep your head level"
+    val s = STEPS[step]
     val y = f.headEulerAngleY; g.yaw = y
-    val ok = when (step) {
-        0 -> abs(y) < 10f
-        1 -> abs(y) in 12f..35f
-        2 -> abs(y) in 12f..35f && y * g.side < 0
-        else -> abs(y) < 20f
-    }
-    return if (ok) null else PROMPTS[step]
+    val poseOk = abs(y) in s.yaw && f.headEulerAngleX in s.pitch && (!s.oppositeSide || y * g.side < 0)
+    if (!poseOk) return s.prompt
+    if ((f.leftEyeOpenProbability ?: 1f) < 0.4f || (f.rightEyeOpenProbability ?: 1f) < 0.4f) return "Keep both eyes open and visible"
+    if (s.needsSmile && (f.smilingProbability ?: 0f) < 0.6f) return "Give one gentle smile"
+    return null
 }
 
 @Composable
@@ -253,7 +273,10 @@ fun CaptureScreen(vm: VM) {
     var front by remember { mutableStateOf(true) }
     var pv by remember { mutableStateOf<PreviewView?>(null) }
     val g = remember { Guide() }
-    val detector = remember { FaceDetection.getClient(FaceDetectorOptions.Builder().setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST).build()) }
+    val detector = remember { FaceDetection.getClient(FaceDetectorOptions.Builder()
+        .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+        .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL) // eyes-open + smile probabilities
+        .build()) }
     val controller = remember {
         LifecycleCameraController(ctx).apply {
             setEnabledUseCases(CameraController.IMAGE_CAPTURE or CameraController.IMAGE_ANALYSIS)
@@ -298,7 +321,8 @@ fun CaptureScreen(vm: VM) {
 
     val step = vm.samples.count { it.state != "rejected" }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Photo ${step.coerceAtMost(TARGET)} of $TARGET · ${PROMPTS[step.coerceAtMost(TARGET - 1)]}", style = MaterialTheme.typography.titleSmall)
+        Text("Photo ${(step + 1).coerceAtMost(TARGET)} of $TARGET · ${STEPS[step.coerceAtMost(TARGET - 1)].prompt}", style = MaterialTheme.typography.titleSmall)
+        Text(TIPS, style = MaterialTheme.typography.bodySmall)
         Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clipToBounds()) {
             AndroidView(
                 factory = { PreviewView(it).apply {
