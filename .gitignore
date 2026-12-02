@@ -1,0 +1,36 @@
+build/
+.gradle/
+local.properties
+.idea/
+*.jks
+
+# Gradle
+.gradle/
+build/
+**/build/
+
+# Android Studio
+.idea/
+*.iml
+captures/
+
+# Local configuration
+local.properties
+
+# Kotlin
+.kotlin/
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# APK and AAB files
+*.apk
+*.aab
+
+# Native build
+.externalNativeBuild/
+.cxx/

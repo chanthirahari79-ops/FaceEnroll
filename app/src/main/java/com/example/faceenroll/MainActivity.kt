@@ -1,0 +1,348 @@
+package com.example.faceenroll
+
+import android.Manifest
+import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.view.CameraController
+import androidx.camera.view.LifecycleCameraController
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import android.os.SystemClock
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.mlkit.vision.MlKitAnalyzer
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+const val NOTICE_VERSION = "v1"
+const val MIN_SAMPLES = 5
+const val MAX_SAMPLES = 10
+const val TARGET = 6
+val PROMPTS = listOf("Look straight at the camera", "Turn your head slightly to one side", "Now turn slightly to the other side",
+    "Look straight; change lighting or position a little", "Look straight, with glasses/cap if you normally wear them", "Look straight, relaxed expression")
+
+enum class Screen { PAIR, HOME, CAPTURE, RESULT }
+data class Sample(val key: String, val file: File, val state: String, val note: String = "")
+
+class VM(app: Application) : AndroidViewModel(app) {
+    private val store = Store(app)
+    private val api = Api(store)
+    private val dir = File(app.noBackupFilesDir, "samples").apply { mkdirs() } // app-private, excluded from backup
+
+    var screen by mutableStateOf(if (store.credential != null) Screen.HOME else Screen.PAIR)
+    var msg by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(false)
+    var enrollmentId by mutableStateOf<String?>(null)
+    val samples = mutableStateListOf<Sample>()
+    var result by mutableStateOf<JSONObject?>(null)
+    val accepted get() = samples.count { it.state == "accepted" }
+
+    init { purge() }
+    private fun purge() { dir.listFiles()?.forEach { it.delete() } }
+
+    private fun run(block: suspend () -> Unit) = viewModelScope.launch {
+        busy = true
+        try { withContext(Dispatchers.IO) { block() } }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { msg = e.message ?: "Unexpected error" }
+        finally { busy = false }
+    }
+
+    fun pair(raw: String) = run {
+        val j = JSONObject(raw) // QR: {"u":"https://host:8443","t":"one-time-token","p":"sha256-cert-fingerprint"}
+        store.baseUrl = j.getString("u"); store.pin = j.getString("p")
+        store.credential = api.completePairing(j.getString("t")).getString("device_credential")
+        screen = Screen.HOME
+    }
+
+    fun unpair() { store.clear(); purge(); samples.clear(); enrollmentId = null; screen = Screen.PAIR }
+
+    fun start(name: String) = run {
+        val r = api.createEnrollment(name.trim(), NOTICE_VERSION)
+        samples.clear(); result = null
+        enrollmentId = r.getString("enrollment_id"); screen = Screen.CAPTURE
+    }
+
+    fun newFile() = File(dir, "${UUID.randomUUID()}.jpg")
+
+    fun addSample(f: File) {
+        if (samples.size >= MAX_SAMPLES) { f.delete(); return }
+        samples.add(Sample(UUID.randomUUID().toString(), f, "uploading")); send(samples.lastIndex)
+    }
+
+    fun send(i: Int) = viewModelScope.launch(Dispatchers.IO) {
+        val s = samples[i]; samples[i] = s.copy(state = "uploading", note = "")
+        try {
+            val r = api.upload(enrollmentId!!, s.file, s.key)
+            val ok = r.optString("status") == "accepted"
+            samples[i] = s.copy(state = if (ok) "accepted" else "rejected", note = r.optString("message", r.optString("reason_code")))
+            s.file.delete() // server has processed it; keep no copy on the phone
+        } catch (e: Exception) { samples[i] = s.copy(state = "pending", note = e.message ?: "Network error, tap retry") }
+    }
+
+    fun finalizeEnrollment() = run {
+        val id = enrollmentId!!
+        api.finalize(id); screen = Screen.RESULT
+        repeat(30) {
+            val r = api.status(id); result = r
+            if (r.optString("state") in setOf("active", "failed") && (r.optBoolean("recognition_ready") || r.optString("state") == "failed")) return@run
+            delay(2000)
+        }
+        msg = "Still processing. Check again later."
+    }
+
+    fun refresh() = run { result = api.status(enrollmentId!!) }
+
+    fun cancel() = run {
+        enrollmentId?.let { runCatching { api.cancel(it) } }
+        purge(); samples.clear(); enrollmentId = null; screen = Screen.HOME
+    }
+
+    fun done() { purge(); samples.clear(); enrollmentId = null; result = null; screen = Screen.HOME }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { App() } } }
+    }
+}
+
+@Composable
+fun App(vm: VM = viewModel()) {
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(16.dp)) {
+        vm.msg?.let {
+            AlertDialog(onDismissRequest = { vm.msg = null }, confirmButton = { TextButton({ vm.msg = null }) { Text("OK") } }, text = { Text(it) })
+        }
+        if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        when (vm.screen) {
+            Screen.PAIR -> PairScreen(vm)
+            Screen.HOME -> HomeScreen(vm)
+            Screen.CAPTURE -> CaptureScreen(vm)
+            Screen.RESULT -> ResultScreen(vm)
+        }
+    }
+}
+
+@Composable
+fun PairScreen(vm: VM) {
+    val ctx = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Pair with server", style = MaterialTheme.typography.headlineSmall)
+        Text("Ask the administrator to approve this device and show the one-time pairing QR code.")
+        Button(onClick = {
+            val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+            GmsBarcodeScanning.getClient(ctx, opts).startScan()
+                .addOnSuccessListener { it.rawValue?.let(vm::pair) }
+                .addOnFailureListener { vm.msg = "Scan failed: ${it.message}" }
+        }) { Text("Scan pairing QR") }
+    }
+}
+
+@Composable
+fun HomeScreen(vm: VM) {
+    var name by remember { mutableStateOf("") }
+    var consent by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("New enrollment", style = MaterialTheme.typography.headlineSmall)
+        OutlinedTextField(name, { name = it }, label = { Text("Display name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(consent, { consent = it })
+            Text("Participant is an adult volunteer and has agreed to the enrollment notice ($NOTICE_VERSION). Photos are used only to create recognition templates.")
+        }
+        Button(onClick = { vm.start(name) }, enabled = consent && name.isNotBlank() && !vm.busy) { Text("Start enrollment") }
+        TextButton(onClick = vm::unpair) { Text("Unpair this device") }
+    }
+}
+
+class Guide {
+    var hint by mutableStateOf("Place your face inside the circle")
+    var ok by mutableStateOf(false)
+    var progress by mutableFloatStateOf(0f)
+    var goodSince = 0L; var lockUntil = 0L; var side = 0; var yaw = 0f
+}
+
+const val HOLD_MS = 1200L
+const val COOLDOWN_MS = 2500L
+
+/** Returns a coaching message, or null when the face is correctly placed for this step. */
+private fun check(faces: List<Face>, w: Float, h: Float, step: Int, g: Guide): String? {
+    if (faces.isEmpty()) return "Place your face inside the circle"
+    if (faces.size > 1) return "Only one person in view"
+    val f = faces[0]; val b = f.boundingBox
+    val cx = w / 2; val cy = h * 0.45f; val r = w * 0.36f
+    if (hypot(b.exactCenterX() - cx, b.exactCenterY() - cy) > 0.28f * r) return "Center your face in the circle"
+    val ratio = b.height() / (2 * r)
+    if (ratio < 0.62f) return "Move closer"
+    if (ratio > 0.98f) return "Move back"
+    if (abs(f.headEulerAngleX) > 15f) return "Keep your head level"
+    val y = f.headEulerAngleY; g.yaw = y
+    val ok = when (step) {
+        0 -> abs(y) < 10f
+        1 -> abs(y) in 12f..35f
+        2 -> abs(y) in 12f..35f && y * g.side < 0
+        else -> abs(y) < 20f
+    }
+    return if (ok) null else PROMPTS[step]
+}
+
+@Composable
+fun GuideOverlay(g: Guide, modifier: Modifier) {
+    Canvas(modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)) {
+        val c = Offset(size.width / 2, size.height * 0.45f); val r = size.width * 0.36f
+        drawRect(Color(0x99000000))
+        drawCircle(Color.Black, r, c, blendMode = BlendMode.Clear)
+        drawCircle(if (g.ok) Color(0xFF2E7D32) else Color.White, r, c, style = Stroke(6f))
+        drawLine(Color(0x66FFFFFF), Offset(c.x, c.y - r), Offset(c.x, c.y + r), 2f)                                   // centre line
+        drawLine(Color(0x66FFFFFF), Offset(c.x - r * 0.6f, c.y - r * 0.15f), Offset(c.x + r * 0.6f, c.y - r * 0.15f), 2f) // eye line
+        if (g.progress > 0f) drawArc(Color(0xFF66BB6A), -90f, 360f * g.progress, false,
+            Offset(c.x - r - 14, c.y - r - 14), Size(2 * (r + 14), 2 * (r + 14)), style = Stroke(10f, cap = StrokeCap.Round))
+    }
+}
+
+@Composable
+fun CaptureScreen(vm: VM) {
+    val ctx = LocalContext.current
+    var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
+    LaunchedEffect(Unit) { if (!granted) launcher.launch(Manifest.permission.CAMERA) }
+    if (!granted) { Text("Camera permission is required."); return }
+
+    val owner = LocalLifecycleOwner.current
+    val main = remember { ContextCompat.getMainExecutor(ctx) }
+    var front by remember { mutableStateOf(true) }
+    var pv by remember { mutableStateOf<PreviewView?>(null) }
+    val g = remember { Guide() }
+    val detector = remember { FaceDetection.getClient(FaceDetectorOptions.Builder().setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST).build()) }
+    val controller = remember {
+        LifecycleCameraController(ctx).apply {
+            setEnabledUseCases(CameraController.IMAGE_CAPTURE or CameraController.IMAGE_ANALYSIS)
+            imageCaptureMode = ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        }
+    }
+
+    fun shoot() {
+        val f = vm.newFile()
+        controller.takePicture(ImageCapture.OutputFileOptions.Builder(f).build(), main, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(o: ImageCapture.OutputFileResults) = vm.addSample(f)
+            override fun onError(e: ImageCaptureException) { f.delete(); vm.msg = "Capture failed: ${e.message}" }
+        })
+    }
+
+    LaunchedEffect(front) {
+        controller.cameraSelector = if (front) androidx.camera.core.CameraSelector.DEFAULT_FRONT_CAMERA
+        else androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA
+    }
+    DisposableEffect(owner) {
+        controller.setImageAnalysisAnalyzer(main, MlKitAnalyzer(listOf(detector), ImageAnalysis.COORDINATE_SYSTEM_VIEW_REFERENCED, main) { res ->
+            val view = pv
+            val step = vm.samples.count { it.state != "rejected" }
+            val now = SystemClock.elapsedRealtime()
+            if (view == null || view.width == 0) return@MlKitAnalyzer
+            if (step >= TARGET) { g.ok = false; g.progress = 0f; g.hint = "All photos taken. Tap Finalize."; return@MlKitAnalyzer }
+            if (now < g.lockUntil) { g.ok = false; g.progress = 0f; g.hint = "Captured. Get ready for the next one…"; return@MlKitAnalyzer }
+            val msg = check(res.getValue(detector) ?: emptyList(), view.width.toFloat(), view.height.toFloat(), step, g)
+            if (msg != null) { g.ok = false; g.goodSince = 0L; g.progress = 0f; g.hint = msg; return@MlKitAnalyzer }
+            g.ok = true; g.hint = "Hold still…"
+            if (g.goodSince == 0L) g.goodSince = now
+            g.progress = ((now - g.goodSince) / HOLD_MS.toFloat()).coerceAtMost(1f)
+            if (now - g.goodSince >= HOLD_MS) {
+                if (step == 1) g.side = if (g.yaw >= 0) 1 else -1
+                g.goodSince = 0L; g.progress = 0f; g.lockUntil = now + COOLDOWN_MS
+                shoot()
+            }
+        })
+        controller.bindToLifecycle(owner)
+        onDispose { controller.clearImageAnalysisAnalyzer(); controller.unbind(); detector.close() }
+    }
+
+    val step = vm.samples.count { it.state != "rejected" }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Photo ${step.coerceAtMost(TARGET)} of $TARGET · ${PROMPTS[step.coerceAtMost(TARGET - 1)]}", style = MaterialTheme.typography.titleSmall)
+        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clipToBounds()) {
+            AndroidView(
+                factory = { PreviewView(it).apply {
+                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                    this.controller = controller; pv = this
+                } },
+                modifier = Modifier.fillMaxSize()
+            )
+            GuideOverlay(g, Modifier.fillMaxSize())
+            Text(g.hint, color = Color.White, style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { front = !front }) { Text("Flip") }
+            Button(onClick = vm::finalizeEnrollment, enabled = vm.accepted >= MIN_SAMPLES && !vm.busy) { Text("Finalize") }
+            OutlinedButton(onClick = vm::cancel) { Text("Cancel") }
+        }
+        LazyColumn(Modifier.weight(1f)) {
+            itemsIndexed(vm.samples) { i, s ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("#${i + 1} ${s.state}${if (s.note.isNotEmpty()) " – ${s.note}" else ""}", Modifier.weight(1f))
+                    if (s.state == "pending") TextButton({ vm.send(i) }) { Text("Retry") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ResultScreen(vm: VM) {
+    val r = vm.result
+    val state = r?.optString("state") ?: "processing"
+    val ready = r?.optBoolean("recognition_ready") ?: false
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Enrollment status", style = MaterialTheme.typography.headlineSmall)
+        Text("Upload received: yes")
+        Text("Samples accepted: ${vm.accepted}")
+        Text("Enrollment active: ${if (state == "active") "yes" else state}")
+        Text("Recognition ready: ${if (ready) "yes" else "not yet"}")
+        r?.optString("message")?.takeIf { it.isNotEmpty() }?.let { Text(it) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = vm::refresh) { Text("Refresh") }
+            Button(onClick = vm::done) { Text("Done") }
+        }
+    }
+}
