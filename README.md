@@ -17,7 +17,11 @@ Server must apply JPEG EXIF orientation. Photos live only in app-private noBacku
 ## Test export (optional)
 Tick "Keep copies for testing" on the home screen before starting. Each captured photo is also copied to the app cache (not backed up).
 "Share ZIP" bundles them into one `.zip` and opens the Android share sheet (WhatsApp, Drive, email...). "Delete copies" removes them;
-they are also removed when the next enrollment starts or the device is unpaired. Off by default. These are real face photos: only share them with the participant's consent.
+they are also removed when the next enrollment starts or the device is unpaired. Off by default.
+
+**Offline fallback:** if the server can't be reached when you tap Start enrollment, the app switches to offline capture automatically
+(or tap "No server? Capture photos offline" on the pairing screen). Photos are saved on the phone only, nothing is uploaded, and you
+share them as a ZIP. If an upload fails mid-enrollment, that photo is also kept locally even with the checkbox off. These are real face photos: only share them with the participant's consent.
 
 ## Not included yet
 Person list/re-enroll/delete screen, WorkManager background retry, on-disk image encryption (EncryptedFile), certificate/credential expiry.

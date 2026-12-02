@@ -119,13 +119,28 @@ class VM(app: Application) : AndroidViewModel(app) {
     fun clearCopies() {
         copiesDir.listFiles()?.forEach { it.delete() }
         shareDir.listFiles()?.forEach { it.delete() }
+        synchronized(copied) { copied.clear() }
         copyCount = 0
     }
 
-    private fun keepCopy(f: File) {
+    /** Offline mode: no server. Photos are only saved on this phone and shared as a ZIP. */
+    var offline by mutableStateOf(false)
+    private val copied = mutableSetOf<String>() // sample keys already copied, so retries don't duplicate
+
+    @Synchronized
+    private fun keepCopy(key: String, f: File) {
+        if (!copied.add(key) || !f.exists()) return
         val n = (copiesDir.listFiles()?.size ?: 0) + 1
         f.copyTo(File(copiesDir, "photo_%02d.jpg".format(n)), overwrite = true)
         copyCount = n
+    }
+
+    private fun home() = if (store.credential != null) Screen.HOME else Screen.PAIR
+
+    /** Capture without any server: used when the server can't be reached or the device isn't paired yet. */
+    fun startOffline() {
+        clearCopies(); samples.clear(); result = null
+        enrollmentId = null; offline = true; screen = Screen.CAPTURE
     }
 
     /** Zips the kept copies and hands the ZIP to [onReady] on the main thread. */
@@ -159,9 +174,14 @@ class VM(app: Application) : AndroidViewModel(app) {
     fun unpair() { store.clear(); purge(); clearCopies(); samples.clear(); enrollmentId = null; screen = Screen.PAIR }
 
     fun start(name: String) = run {
-        val r = api.createEnrollment(name.trim(), NOTICE_VERSION)
+        val r = try { api.createEnrollment(name.trim(), NOTICE_VERSION) }
+        catch (e: java.io.IOException) { // connection failed: keep going offline so the photos are not lost
+            startOffline()
+            msg = "Could not reach the server (${e.message}). Capturing offline: photos are saved on this phone and can be shared as a ZIP."
+            return@run
+        }
         clearCopies() // copies only ever hold the current enrollment's photos
-        samples.clear(); result = null
+        samples.clear(); result = null; offline = false
         enrollmentId = r.getString("enrollment_id"); screen = Screen.CAPTURE
     }
 
@@ -169,11 +189,12 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     fun addSample(f: File) {
         if (samples.size >= MAX_SAMPLES) { f.delete(); return }
-        samples.add(Sample(UUID.randomUUID().toString(), f, "uploading")); val i = samples.lastIndex
+        val s = Sample(UUID.randomUUID().toString(), f, if (offline) "saved" else "uploading", if (offline) "saved on this phone" else "")
+        samples.add(s); val i = samples.lastIndex
         // Copy first (off the main thread), then upload: send() deletes the original once the server answers.
         viewModelScope.launch(Dispatchers.IO) {
-            if (keepCopies) runCatching { keepCopy(f) }.onFailure { msg = "Could not keep a copy: ${it.message}" }
-            send(i)
+            if (keepCopies || offline) runCatching { keepCopy(s.key, f) }.onFailure { msg = "Could not keep a copy: ${it.message}" }
+            if (!offline) send(i)
         }
     }
 
@@ -184,7 +205,11 @@ class VM(app: Application) : AndroidViewModel(app) {
             val ok = r.optString("status") == "accepted"
             samples[i] = s.copy(state = if (ok) "accepted" else "rejected", note = r.optString("message", r.optString("reason_code")))
             s.file.delete() // server has processed it; keep no copy on the phone
-        } catch (e: Exception) { samples[i] = s.copy(state = "pending", note = e.message ?: "Network error, tap retry") }
+        } catch (e: Exception) {
+            // Upload failed (e.g. no connection): keep a local copy so the photo can still be shared as a ZIP.
+            runCatching { keepCopy(s.key, s.file) }
+            samples[i] = s.copy(state = "pending", note = (e.message ?: "Network error") + " – saved on this phone, tap retry")
+        }
     }
 
     fun finalizeEnrollment() = run {
@@ -202,10 +227,10 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     fun cancel() = run {
         enrollmentId?.let { runCatching { api.cancel(it) } }
-        purge(); samples.clear(); enrollmentId = null; screen = Screen.HOME
+        purge(); samples.clear(); enrollmentId = null; offline = false; screen = home() // kept copies (if any) stay shareable
     }
 
-    fun done() { purge(); samples.clear(); enrollmentId = null; result = null; screen = Screen.HOME }
+    fun done() { purge(); samples.clear(); enrollmentId = null; result = null; offline = false; screen = home() }
 }
 
 class MainActivity : ComponentActivity() {
@@ -243,6 +268,8 @@ fun PairScreen(vm: VM) {
                 .addOnSuccessListener { it.rawValue?.let(vm::pair) }
                 .addOnFailureListener { vm.msg = "Scan failed: ${it.message}" }
         }) { Text("Scan pairing QR") }
+        OutlinedButton(onClick = vm::startOffline) { Text("No server? Capture photos offline") }
+        ExportRow(vm)
     }
 }
 
@@ -373,7 +400,7 @@ fun CaptureScreen(vm: VM) {
             val step = vm.samples.count { it.state != "rejected" }
             val now = SystemClock.elapsedRealtime()
             if (view == null || view.width == 0) return@MlKitAnalyzer
-            if (step >= TARGET) { g.ok = false; g.progress = 0f; g.hint = "All photos taken. Tap Finalize."; return@MlKitAnalyzer }
+            if (step >= TARGET) { g.ok = false; g.progress = 0f; g.hint = if (vm.offline) "All photos taken. Tap Done, then Share ZIP." else "All photos taken. Tap Finalize."; return@MlKitAnalyzer }
             if (now < g.lockUntil) { g.ok = false; g.progress = 0f; g.hint = "Captured. Get ready for the next one…"; return@MlKitAnalyzer }
             val msg = check(res.getValue(detector) ?: emptyList(), view.width.toFloat(), view.height.toFloat(), step, g)
             if (msg != null) { g.ok = false; g.goodSince = 0L; g.progress = 0f; g.hint = msg; return@MlKitAnalyzer }
@@ -393,7 +420,7 @@ fun CaptureScreen(vm: VM) {
     val step = vm.samples.count { it.state != "rejected" }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Photo ${(step + 1).coerceAtMost(TARGET)} of $TARGET · ${STEPS[step.coerceAtMost(TARGET - 1)].prompt}", style = MaterialTheme.typography.titleSmall)
-        Text(TIPS, style = MaterialTheme.typography.bodySmall)
+        Text(if (vm.offline) "Offline: photos are saved on this phone only. Tap Done, then Share ZIP. $TIPS" else TIPS, style = MaterialTheme.typography.bodySmall)
         Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clipToBounds()) {
             AndroidView(
                 factory = { PreviewView(it).apply {
@@ -409,8 +436,8 @@ fun CaptureScreen(vm: VM) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { front = !front }) { Text("Flip") }
-            Button(onClick = vm::finalizeEnrollment, enabled = vm.accepted >= MIN_SAMPLES && !vm.busy) { Text("Finalize") }
-            OutlinedButton(onClick = vm::cancel) { Text("Cancel") }
+            if (!vm.offline) Button(onClick = vm::finalizeEnrollment, enabled = vm.accepted >= MIN_SAMPLES && !vm.busy) { Text("Finalize") }
+            OutlinedButton(onClick = vm::cancel) { Text(if (vm.offline) "Done" else "Cancel") }
         }
         ExportRow(vm)
         LazyColumn(Modifier.weight(1f)) {
