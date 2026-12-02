@@ -14,5 +14,10 @@ TLS is trusted only for that fingerprint. No trust-all bypass. Cleartext is disa
 - DELETE /v1/enrollments/{id}
 Server must apply JPEG EXIF orientation. Photos live only in app-private noBackup storage and are deleted after the server answers.
 
+## Test export (optional)
+Tick "Keep copies for testing" on the home screen before starting. Each captured photo is also copied to the app cache (not backed up).
+"Share ZIP" bundles them into one `.zip` and opens the Android share sheet (WhatsApp, Drive, email...). "Delete copies" removes them;
+they are also removed when the next enrollment starts or the device is unpaired. Off by default. These are real face photos: only share them with the participant's consent.
+
 ## Not included yet
 Person list/re-enroll/delete screen, WorkManager background retry, on-disk image encryption (EncryptedFile), certificate/credential expiry.

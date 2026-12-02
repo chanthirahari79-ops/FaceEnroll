@@ -51,8 +51,16 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlinx.coroutines.*
 import org.json.JSONObject
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 const val NOTICE_VERSION = "v1"
 const val MIN_SAMPLES = 5
@@ -99,8 +107,39 @@ class VM(app: Application) : AndroidViewModel(app) {
     var result by mutableStateOf<JSONObject?>(null)
     val accepted get() = samples.count { it.state == "accepted" }
 
+    // Optional test export: copies live in the app cache (excluded from backup) until deleted or the next enrollment starts.
+    private val copiesDir = File(app.cacheDir, "photo_copies").apply { mkdirs() }
+    private val shareDir = File(app.cacheDir, "share").apply { mkdirs() }
+    var keepCopies by mutableStateOf(false)
+    var copyCount by mutableIntStateOf(copiesDir.listFiles()?.size ?: 0)
+
     init { purge() }
     private fun purge() { dir.listFiles()?.forEach { it.delete() } }
+
+    fun clearCopies() {
+        copiesDir.listFiles()?.forEach { it.delete() }
+        shareDir.listFiles()?.forEach { it.delete() }
+        copyCount = 0
+    }
+
+    private fun keepCopy(f: File) {
+        val n = (copiesDir.listFiles()?.size ?: 0) + 1
+        f.copyTo(File(copiesDir, "photo_%02d.jpg".format(n)), overwrite = true)
+        copyCount = n
+    }
+
+    /** Zips the kept copies and hands the ZIP to [onReady] on the main thread. */
+    fun exportZip(onReady: (File) -> Unit) = run {
+        val files = copiesDir.listFiles()?.sortedBy { it.name }.orEmpty()
+        if (files.isEmpty()) { msg = "No saved photos yet. Turn on \"Keep copies for testing\" before capturing."; return@run }
+        shareDir.listFiles()?.forEach { it.delete() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val zip = File(shareDir, "faceenroll_photos_$stamp.zip")
+        ZipOutputStream(zip.outputStream().buffered()).use { z ->
+            files.forEach { f -> z.putNextEntry(ZipEntry(f.name)); f.inputStream().use { it.copyTo(z) }; z.closeEntry() }
+        }
+        withContext(Dispatchers.Main) { onReady(zip) }
+    }
 
     private fun run(block: suspend () -> Unit) = viewModelScope.launch {
         busy = true
@@ -117,10 +156,11 @@ class VM(app: Application) : AndroidViewModel(app) {
         screen = Screen.HOME
     }
 
-    fun unpair() { store.clear(); purge(); samples.clear(); enrollmentId = null; screen = Screen.PAIR }
+    fun unpair() { store.clear(); purge(); clearCopies(); samples.clear(); enrollmentId = null; screen = Screen.PAIR }
 
     fun start(name: String) = run {
         val r = api.createEnrollment(name.trim(), NOTICE_VERSION)
+        clearCopies() // copies only ever hold the current enrollment's photos
         samples.clear(); result = null
         enrollmentId = r.getString("enrollment_id"); screen = Screen.CAPTURE
     }
@@ -129,7 +169,12 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     fun addSample(f: File) {
         if (samples.size >= MAX_SAMPLES) { f.delete(); return }
-        samples.add(Sample(UUID.randomUUID().toString(), f, "uploading")); send(samples.lastIndex)
+        samples.add(Sample(UUID.randomUUID().toString(), f, "uploading")); val i = samples.lastIndex
+        // Copy first (off the main thread), then upload: send() deletes the original once the server answers.
+        viewModelScope.launch(Dispatchers.IO) {
+            if (keepCopies) runCatching { keepCopy(f) }.onFailure { msg = "Could not keep a copy: ${it.message}" }
+            send(i)
+        }
     }
 
     fun send(i: Int) = viewModelScope.launch(Dispatchers.IO) {
@@ -212,9 +257,35 @@ fun HomeScreen(vm: VM) {
             Checkbox(consent, { consent = it })
             Text("Participant is an adult volunteer and has agreed to the enrollment notice ($NOTICE_VERSION). Photos are used only to create recognition templates.")
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(vm.keepCopies, { vm.keepCopies = it })
+            Text("Keep copies for testing. Photos stay on this phone (app storage) until you delete them or start a new enrollment.")
+        }
         Button(onClick = { vm.start(name) }, enabled = consent && name.isNotBlank() && !vm.busy) { Text("Start enrollment") }
+        ExportRow(vm)
         TextButton(onClick = vm::unpair) { Text("Unpair this device") }
     }
+}
+
+/** Share / delete the kept test copies. Only visible while copies exist. */
+@Composable
+fun ExportRow(vm: VM) {
+    val ctx = LocalContext.current
+    if (vm.copyCount == 0) return
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Button(onClick = { vm.exportZip { shareZip(ctx, it) } }, enabled = !vm.busy) { Text("Share ZIP (${vm.copyCount})") }
+        OutlinedButton(onClick = vm::clearCopies) { Text("Delete copies") }
+    }
+}
+
+fun shareZip(ctx: Context, zip: File) {
+    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", zip)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/zip"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    ctx.startActivity(Intent.createChooser(send, "Share photos ZIP"))
 }
 
 class Guide {
@@ -341,6 +412,7 @@ fun CaptureScreen(vm: VM) {
             Button(onClick = vm::finalizeEnrollment, enabled = vm.accepted >= MIN_SAMPLES && !vm.busy) { Text("Finalize") }
             OutlinedButton(onClick = vm::cancel) { Text("Cancel") }
         }
+        ExportRow(vm)
         LazyColumn(Modifier.weight(1f)) {
             itemsIndexed(vm.samples) { i, s ->
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -368,5 +440,6 @@ fun ResultScreen(vm: VM) {
             OutlinedButton(onClick = vm::refresh) { Text("Refresh") }
             Button(onClick = vm::done) { Text("Done") }
         }
+        ExportRow(vm)
     }
 }
