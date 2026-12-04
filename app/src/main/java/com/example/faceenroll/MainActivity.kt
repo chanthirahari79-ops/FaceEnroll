@@ -13,7 +13,9 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.view.CameraController
 import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
@@ -89,7 +91,7 @@ val STEPS = listOf(
     Step("Look straight in your normal room lighting (glasses/cap if you wear them, no glare, eyes uncovered)", 0f..10f, -10f..10f),
 )
 val TARGET = STEPS.size
-const val TIPS = "Tips: no filters, no strong shadows, no blur, eyes uncovered."
+const val TIPS = "Match the glowing head: same size, same spot, same angle. Even light on your face (face a window or lamp), no filters, no blur, eyes uncovered."
 
 enum class Screen { PAIR, HOME, CAPTURE, RESULT }
 data class Sample(val key: String, val file: File, val state: String, val note: String = "")
@@ -315,10 +317,20 @@ fun shareZip(ctx: Context, zip: File) {
     ctx.startActivity(Intent.createChooser(send, "Share photos ZIP"))
 }
 
+/** Per-frame result of each criterion, shown as a checklist under the camera. */
+data class Checks(
+    val face: Boolean = false, val single: Boolean = false, val centered: Boolean = false, val dist: Boolean = false,
+    val pose: Boolean = false, val eyes: Boolean = false, val smile: Boolean = false,
+)
+
 class Guide {
     var hint by mutableStateOf("Place your face inside the circle")
     var ok by mutableStateOf(false)
     var progress by mutableFloatStateOf(0f)
+    var checks by mutableStateOf(Checks())
+    var distance by mutableIntStateOf(0)          // -1 too far, 0 ok, 1 too close
+    var hasFace by mutableStateOf(false)
+    var fx by mutableFloatStateOf(0f); var fy by mutableFloatStateOf(0f) // detected face centre (view pixels)
     var goodSince = 0L; var lockUntil = 0L; var side = 0; var yaw = 0f
 }
 
@@ -327,21 +339,44 @@ const val COOLDOWN_MS = 2500L
 
 /** Returns a coaching message, or null when the face is correctly placed for this step. */
 private fun check(faces: List<Face>, w: Float, h: Float, step: Int, g: Guide): String? {
-    if (faces.isEmpty()) return "Place your face inside the circle"
-    if (faces.size > 1) return "Only one person in view"
+    val s = STEPS[step]
+    if (faces.size != 1) {
+        g.hasFace = false; g.distance = 0
+        g.checks = Checks(face = faces.isNotEmpty(), single = faces.size <= 1)
+        return if (faces.isEmpty()) "Place your face inside the circle" else "Only one person in view"
+    }
     val f = faces[0]; val b = f.boundingBox
     val cx = w / 2; val cy = h * 0.45f; val r = w * 0.36f
-    if (hypot(b.exactCenterX() - cx, b.exactCenterY() - cy) > 0.28f * r) return "Center your face in the circle"
+    g.hasFace = true; g.fx = b.exactCenterX(); g.fy = b.exactCenterY()
+    val centered = hypot(b.exactCenterX() - cx, b.exactCenterY() - cy) <= 0.28f * r
     val ratio = b.height() / (2 * r)
-    if (ratio < 0.62f) return "Move closer"
-    if (ratio > 0.98f) return "Move back"
-    val s = STEPS[step]
-    val y = f.headEulerAngleY; g.yaw = y
-    val poseOk = abs(y) in s.yaw && f.headEulerAngleX in s.pitch && (!s.oppositeSide || y * g.side < 0)
-    if (!poseOk) return s.prompt
-    if ((f.leftEyeOpenProbability ?: 1f) < 0.4f || (f.rightEyeOpenProbability ?: 1f) < 0.4f) return "Keep both eyes open and visible"
-    if (s.needsSmile && (f.smilingProbability ?: 0f) < 0.6f) return "Give one gentle smile"
-    return null
+    g.distance = if (ratio < 0.62f) -1 else if (ratio > 0.98f) 1 else 0
+    val y = f.headEulerAngleY; val x = f.headEulerAngleX; g.yaw = y
+    val yawOk = abs(y) in s.yaw && (!s.oppositeSide || y * g.side < 0)
+    val pitchOk = x in s.pitch
+    val eyesOk = (f.leftEyeOpenProbability ?: 1f) >= 0.4f && (f.rightEyeOpenProbability ?: 1f) >= 0.4f
+    val smileOk = !s.needsSmile || (f.smilingProbability ?: 0f) >= 0.6f
+    g.checks = Checks(true, true, centered, g.distance == 0, yawOk && pitchOk, eyesOk, smileOk)
+    return when {
+        !centered -> "Center your face in the circle"
+        g.distance < 0 -> "Move closer"
+        g.distance > 0 -> "Move back"
+        !yawOk -> yawHint(y, s, g)
+        !pitchOk -> if (x < s.pitch.start) "Look up a little" else "Look down a little"
+        !eyesOk -> "Keep both eyes open and visible"
+        !smileOk -> "Give one gentle smile"
+        else -> null
+    }
+}
+
+private fun yawHint(y: Float, s: Step, g: Guide): String {
+    val a = abs(y)
+    return when {
+        s.oppositeSide && y * g.side >= 0 -> "Turn to the other side"
+        a < s.yaw.start -> "Turn a little more"
+        s.yaw.start == 0f -> "Face the camera straight"
+        else -> "Turn back a little"
+    }
 }
 
 @Composable
@@ -369,6 +404,7 @@ fun CaptureScreen(vm: VM) {
     val owner = LocalLifecycleOwner.current
     val main = remember { ContextCompat.getMainExecutor(ctx) }
     var front by remember { mutableStateOf(true) }
+    var showGuide by remember { mutableStateOf(true) }
     var pv by remember { mutableStateOf<PreviewView?>(null) }
     val g = remember { Guide() }
     val detector = remember { FaceDetection.getClient(FaceDetectorOptions.Builder()
@@ -431,11 +467,20 @@ fun CaptureScreen(vm: VM) {
                 modifier = Modifier.fillMaxSize()
             )
             GuideOverlay(g, Modifier.fillMaxSize())
+            if (showGuide && step < TARGET) HologramFace(step, g, Modifier.fillMaxSize())
             Text(g.hint, color = Color.White, style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val c = g.checks
+        fun mark(ok: Boolean, label: String) = (if (ok) "✓ " else "○ ") + label
+        Text(listOfNotNull(
+            mark(c.face && c.single, "One face"), mark(c.centered, "Centered"), mark(c.dist, "Distance"),
+            mark(c.pose, "Head pose"), mark(c.eyes, "Eyes open"),
+            if (STEPS[step.coerceAtMost(TARGET - 1)].needsSmile) mark(c.smile, "Smile") else null,
+        ).joinToString("   "), style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { front = !front }) { Text("Flip") }
+            OutlinedButton(onClick = { showGuide = !showGuide }) { Text(if (showGuide) "Hide guide" else "Show guide") }
             if (!vm.offline) Button(onClick = vm::finalizeEnrollment, enabled = vm.accepted >= MIN_SAMPLES && !vm.busy) { Text("Finalize") }
             OutlinedButton(onClick = vm::cancel) { Text(if (vm.offline) "Done" else "Cancel") }
         }

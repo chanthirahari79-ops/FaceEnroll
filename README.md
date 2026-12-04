@@ -14,6 +14,16 @@ TLS is trusted only for that fingerprint. No trust-all bypass. Cleartext is disa
 - DELETE /v1/enrollments/{id}
 Server must apply JPEG EXIF orientation. Photos live only in app-private noBackup storage and are deleted after the server answers.
 
+## Holographic face guide
+The capture screen shows a semi-transparent, glowing wireframe head (`FaceGuide.kt`) that loops smoothly through the pose for the current step
+(pause, ease to the pose, hold, ease back), so you can see how to turn, tilt or smile. It also shows:
+- **Size / distance:** the hologram is drawn at the ideal face size; orange arrows around the ring point outward when you are too far and inward when too close.
+- **Placement:** if your face is off-centre, an orange dot marks your face with a dashed line to the circle centre.
+- **Direction:** white chevrons travel the way to move your head.
+- **Match:** when your pose is accepted the hologram turns green and holds still while the countdown runs.
+- **Checklist** under the preview (one face, centred, distance, head pose, eyes open, smile) and specific coaching text ("Turn a little more", "Look up a little"...).
+"Hide guide" turns the hologram off. Angles come from the `STEPS` list, so the animation always matches what the checker accepts.
+
 ## Test export (optional)
 Tick "Keep copies for testing" on the home screen before starting. Each captured photo is also copied to the app cache (not backed up).
 "Share ZIP" bundles them into one `.zip` and opens the Android share sheet (WhatsApp, Drive, email...). "Delete copies" removes them;
