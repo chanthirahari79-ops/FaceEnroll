@@ -78,20 +78,21 @@ data class Step(
     val pitch: ClosedFloatingPointRange<Float>,
     val oppositeSide: Boolean = false,
     val needsSmile: Boolean = false,
+    val cue: String = "", // caption for steps where the head does not move
 )
 
 // 7 useful photos, not dozens of similar ones. No full profiles (max ~25°).
 val STEPS = listOf(
-    Step("Look straight at the camera, both eyes visible", 0f..10f, -10f..10f),
+    Step("Look straight at the camera, both eyes visible", 0f..10f, -10f..10f, cue = "Look straight at the camera"),
     Step("Turn slightly to one side (about 15–20°), both eyes visible", 12f..25f, -10f..10f),
     Step("Now turn slightly to the other side (about 15–20°)", 12f..25f, -10f..10f, oppositeSide = true),
     Step("Look slightly up (about 10–15°)", 0f..10f, 8f..20f),
     Step("Look slightly down (about 10–15°)", 0f..10f, -20f..-8f),
     Step("Look straight with one gentle smile", 0f..10f, -10f..10f, needsSmile = true),
-    Step("Look straight in your normal room lighting (glasses/cap if you wear them, no glare, eyes uncovered)", 0f..10f, -10f..10f),
+    Step("Look straight in your normal room lighting (glasses/cap if you wear them, no glare, eyes uncovered)", 0f..10f, -10f..10f, cue = "Look straight · even light, eyes uncovered"),
 )
 val TARGET = STEPS.size
-const val TIPS = "Match the glowing head: same size, same spot, same angle. Even light on your face (face a window or lamp), no filters, no blur, eyes uncovered."
+const val TIPS = "Copy the glowing head: same size, same spot. Keep the white dots inside the green zones. Even light on your face (face a window or lamp), no filters, no blur, eyes uncovered."
 
 enum class Screen { PAIR, HOME, CAPTURE, RESULT }
 data class Sample(val key: String, val file: File, val state: String, val note: String = "")
@@ -331,7 +332,8 @@ class Guide {
     var distance by mutableIntStateOf(0)          // -1 too far, 0 ok, 1 too close
     var hasFace by mutableStateOf(false)
     var fx by mutableFloatStateOf(0f); var fy by mutableFloatStateOf(0f) // detected face centre (view pixels)
-    var goodSince = 0L; var lockUntil = 0L; var side = 0; var yaw = 0f
+    var yaw by mutableFloatStateOf(0f); var pitch by mutableFloatStateOf(0f) // live head angles, drawn by the Turn/Tilt meters
+    var goodSince = 0L; var lockUntil = 0L; var side = 0
 }
 
 const val HOLD_MS = 1200L
@@ -351,7 +353,7 @@ private fun check(faces: List<Face>, w: Float, h: Float, step: Int, g: Guide): S
     val centered = hypot(b.exactCenterX() - cx, b.exactCenterY() - cy) <= 0.28f * r
     val ratio = b.height() / (2 * r)
     g.distance = if (ratio < 0.62f) -1 else if (ratio > 0.98f) 1 else 0
-    val y = f.headEulerAngleY; val x = f.headEulerAngleX; g.yaw = y
+    val y = f.headEulerAngleY; val x = f.headEulerAngleX; g.yaw = y; g.pitch = x
     val yawOk = abs(y) in s.yaw && (!s.oppositeSide || y * g.side < 0)
     val pitchOk = x in s.pitch
     val eyesOk = (f.leftEyeOpenProbability ?: 1f) >= 0.4f && (f.rightEyeOpenProbability ?: 1f) >= 0.4f
@@ -455,7 +457,8 @@ fun CaptureScreen(vm: VM) {
 
     val step = vm.samples.count { it.state != "rejected" }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Photo ${(step + 1).coerceAtMost(TARGET)} of $TARGET · ${STEPS[step.coerceAtMost(TARGET - 1)].prompt}", style = MaterialTheme.typography.titleSmall)
+        StepDots(step, TARGET)
+        Text("Photo ${(step + 1).coerceAtMost(TARGET)} of $TARGET ·${STEPS[step.coerceAtMost(TARGET - 1)].prompt}", style = MaterialTheme.typography.titleSmall)
         Text(if (vm.offline) "Offline: photos are saved on this phone only. Tap Done, then Share ZIP. $TIPS" else TIPS, style = MaterialTheme.typography.bodySmall)
         Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clipToBounds()) {
             AndroidView(
@@ -467,7 +470,7 @@ fun CaptureScreen(vm: VM) {
                 modifier = Modifier.fillMaxSize()
             )
             GuideOverlay(g, Modifier.fillMaxSize())
-            if (showGuide && step < TARGET) HologramFace(step, g, Modifier.fillMaxSize())
+            if (showGuide && step < TARGET) HologramGuide(step, g, Modifier.fillMaxSize())
             Text(g.hint, color = Color.White, style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp))
         }
