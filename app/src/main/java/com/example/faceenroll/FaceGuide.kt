@@ -158,7 +158,7 @@ fun HologramGuide(step: Int, g: Guide, modifier: Modifier = Modifier) {
         Canvas(Modifier.fillMaxSize()) {
             val c = Offset(size.width / 2f, size.height * 0.45f)
             val ring = size.width * 0.36f
-            val sc = ring * 0.80f // head height = 80% of the ring: the distance the checker accepts (62-98%)
+            val sc = ring * 0.80f // head height = 80% of the ring: the middle of the distance the checker accepts (50-110%)
             val p = profile(t)
             val k = p + (1f - p) * lock
             val rot = Rot(target.yaw * k, target.pitch * k)

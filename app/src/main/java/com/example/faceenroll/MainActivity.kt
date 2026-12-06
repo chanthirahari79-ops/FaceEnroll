@@ -336,7 +336,7 @@ class Guide {
     var goodSince = 0L; var lockUntil = 0L; var side = 0
 }
 
-const val HOLD_MS = 1200L
+const val HOLD_MS = 500L
 const val COOLDOWN_MS = 2500L
 
 /** Returns a coaching message, or null when the face is correctly placed for this step. */
@@ -350,9 +350,12 @@ private fun check(faces: List<Face>, w: Float, h: Float, step: Int, g: Guide): S
     val f = faces[0]; val b = f.boundingBox
     val cx = w / 2; val cy = h * 0.45f; val r = w * 0.36f
     g.hasFace = true; g.fx = b.exactCenterX(); g.fy = b.exactCenterY()
-    val centered = hypot(b.exactCenterX() - cx, b.exactCenterY() - cy) <= 0.28f * r
+    // Tolerances are deliberately loose: the server finds and aligns the face, so the phone only needs a roughly framed face.
+    // Turning or tilting moves the detected face box, so those steps get extra room to stay centred.
+    val moves = s.yaw.start > 0f || s.pitch.start > 5f || s.pitch.endInclusive < -5f
+    val centered = hypot(b.exactCenterX() - cx, b.exactCenterY() - cy) <= (if (moves) 0.65f else 0.40f) * r
     val ratio = b.height() / (2 * r)
-    g.distance = if (ratio < 0.62f) -1 else if (ratio > 0.98f) 1 else 0
+    g.distance = if (ratio < 0.50f) -1 else if (ratio > 1.10f) 1 else 0
     val y = f.headEulerAngleY; val x = f.headEulerAngleX; g.yaw = y; g.pitch = x
     val yawOk = abs(y) in s.yaw && (!s.oppositeSide || y * g.side < 0)
     val pitchOk = x in s.pitch
